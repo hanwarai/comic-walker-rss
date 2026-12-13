@@ -3,9 +3,16 @@ name: publish from monorepo
 # 生成コードと依存は hanwarai/rss に集約し、このリポジトリは配信先 (Pages) だけを持つ。
 # 購読 URL を変えないための構成で、Pages の source 設定 (build_type=workflow) も変えない。
 #
-# 実地検証が済むまで workflow_dispatch のみ。既存の gh-pages.yaml は触らないので、
-# このファイルを足しても本番配信は変わらない。
+# hanwarai/rss への push ではこのワークフローは起動しない (GitHub は他リポジトリの push を
+# イベントにしない)。生成コードを直した結果が配信に出るのは、最大 12 時間後の schedule
+# 実行か、手動の workflow_dispatch。即時反映が要るなら repository_dispatch への切り替えが
+# 必要になるが、それには rss 側に本リポへの write 権を持つトークンが要るので採っていない
 on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 */12 * * *"
   workflow_dispatch:
 
 permissions:
