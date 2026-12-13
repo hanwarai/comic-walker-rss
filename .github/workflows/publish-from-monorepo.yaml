@@ -1,0 +1,122 @@
+name: publish from monorepo
+
+# 生成コードと依存は hanwarai/rss に集約し、このリポジトリは配信先 (Pages) だけを持つ。
+# 購読 URL を変えないための構成で、Pages の source 設定 (build_type=workflow) も変えない。
+#
+# 実地検証が済むまで workflow_dispatch のみ。既存の gh-pages.yaml は触らないので、
+# このファイルを足しても本番配信は変わらない。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+    steps:
+      # 自リポジトリは checkout しない。このリポジトリが持つのは配信先の Pages だけで、
+      # feed.csv もテンプレートも hanwarai/rss 側にある
+      #
+      # ref を SHA ではなく main にしているのは、11 リポの配信を 1 か所の修正で直せる
+      # ようにするため。代償として rss の main が壊れると 11 本すべての配信が同時に
+      # 止まるので、rss 側の check は必須チェックにしてある
+      - name: Checkout the generator monorepo
+        uses: actions/checkout@v7
+        with:
+          repository: hanwarai/rss
+          ref: main
+
+      - name: Resolve uv version
+        id: uv-version
+        run: .github/scripts/resolve-uv-version.sh >> "$GITHUB_OUTPUT"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: ${{ steps.uv-version.outputs.version }}
+          enable-cache: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: "pyproject.toml"
+
+      - name: Install the project
+        run: uv sync --locked --all-extras
+
+      # 今回の実行で取得に失敗した作品を公開サイトから消さないための保険。
+      # feeds/ は追跡していないので checkout 直後は空で、seed が無いと取得に失敗した
+      # 作品がデプロイから落ちて {work_code}.xml が 404 になる。
+      # 取得対象は feed.csv の作品コードに限る。公開中のファイルをグロブで拾うと
+      # feed.csv から消した作品が復活してしまう
+      - name: Seed feeds/ from the currently published site
+        env:
+          PAGES_BASE_URL: https://hanwarai.github.io/comic-walker-rss
+        run: |
+          set -euo pipefail
+          mkdir -p sites/comic_walker/feeds
+          while IFS=, read -r work_code _ || [ -n "$work_code" ]; do
+            work_code=$(printf '%s' "$work_code" | tr -d '[:space:]')
+            case "$work_code" in
+              KC_*_S) ;;
+              *) continue ;;
+            esac
+            curl -sfL --max-time 30 -o "sites/comic_walker/feeds/${work_code}.xml" \
+              "$PAGES_BASE_URL/${work_code}.xml" || true
+          done < sites/comic_walker/feed.csv
+          ls -l sites/comic_walker/feeds/
+
+      # index が空になる取得結果なら rsskit が ValueError で止める。
+      # build が落ちれば upload-pages-artifact に到達せず、前回のデプロイが残る
+      - name: Generate feeds
+        run: uv run python -m sites.comic_walker
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: sites/comic_walker/feeds
+
+  publish:
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+  # 生成が落ちると前回のデプロイが残るだけで、誰も見なければ静かに腐る。
+  # schedule に繋いだあとも気づけるよう Issue を起票する
+  notify-failure:
+    needs: [build, publish]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update tracking issue on failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          ISSUE_TITLE: "publish from monorepo is failing"
+          ISSUE_LABEL: ci-failure
+        run: |
+          set -euo pipefail
+          existing="$(gh issue list --state open --label "$ISSUE_LABEL" --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // empty')"
+          body="Scheduled run failed. See [run #${RUN_ID}](${RUN_URL})."
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh label create "$ISSUE_LABEL" --color B60205 --description "CI pipeline failure" 2>/dev/null || true
+            gh issue create --title "$ISSUE_TITLE" --label "$ISSUE_LABEL" --body "$body"
+          fi
