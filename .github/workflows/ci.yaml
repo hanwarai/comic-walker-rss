@@ -1,5 +1,7 @@
 name: ci
 
+# 生成コードは hanwarai/rss にあり、その lint / 型検査 / テストは向こうの ci.yaml が回す。
+# ここに残すのはワークフロー定義自体の検査だけ。
 on:
   pull_request:
 
@@ -11,64 +13,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ジョブ名 check は main の branch protection が必須チェックにしている。
+  # 変えると必須チェックが報告されず、PR が永久に pending になる
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      # uv 本体のバージョンは pyproject.toml の [dependency-groups] ci にピンしてあり、
-      # Dependabot (uv エコシステム) がそれを bump する。読み取りは ci.yaml と
-      # gh-pages.yaml で共有するためスクリプトに切り出してある
-      # (仕様は tests/test_resolve_uv_version.py が固定)。
-      - name: Resolve uv version
-        id: uv-version
-        run: .github/scripts/resolve-uv-version.sh >> "$GITHUB_OUTPUT"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          version: ${{ steps.uv-version.outputs.version }}
-          enable-cache: true
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version-file: "pyproject.toml"
-
-      # --locked: `--frozen` は uv.lock を使うだけで pyproject.toml との整合性を検証しない。
-      # Dependabot PR の lock ずれはここでしか検出できないため --locked を使う。
-      - name: Install the project
-        run: uv sync --locked --all-extras
-
-      # ワークフロー定義自体の lint。actionlint 本体のバージョンは action 既定の latest に
-      # 任せる (ここを固定すると Dependabot が追えないピンになり、黙って腐る)。action 自体は
-      # SHA ピンなので供給網は押さえられている。
+      # actionlint 本体のバージョンは action 既定の latest に任せる (ここを固定すると
+      # Dependabot が追えないピンになり、黙って腐る)。action 自体は SHA ピン
       - name: Lint workflows
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
 
       # actionlint は式の中身しか検査しない。二重波括弧が一重に潰れると、YAML としても
       # ワークフロー定義としても妥当な「ただの文字列」になり、警告なしで素通りしてしまう
       # (2026-09-04: 実際に 6 リポジトリで Dependabot auto-merge が数日サイレントに壊れた)。
-      # 潰れた式を機械的に弾く。シェル変数の展開は波括弧の直後に空白を置かず、変数名に
-      # ドットや括弧も含まないため誤検知しない。
+      # シェル変数の展開は波括弧の直後に空白を置かず、変数名にドットや括弧も含まないため
+      # 誤検知しない
       - name: Guard against collapsed expressions
         run: |
           if grep -rnE '\$\{ |\$\{(github|secrets|steps|env|inputs|matrix|needs|runner|job|jobs|vars|strategy|hashFiles)[.(]' .github/workflows/; then
             echo "::error::GitHub Actions の式が波括弧 1 組に潰れている。上記の箇所を二重波括弧に直すこと"
             exit 1
           fi
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Format check
-        run: uv run ruff format --check .
-
-      - name: Type check
-        run: uv run mypy
-
-      # feeds/ の生成 (uv run main.py) は comic-walker.com への実アクセスを伴い
-      # PR を外部サイトの可用性に依存させるため、ここでは実行しない。
-      # 実フェッチの検証は main への push と 12 時間ごとの schedule 実行が担う。
-      - name: Run tests
-        run: uv run pytest
